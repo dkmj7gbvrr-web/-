@@ -745,6 +745,21 @@
     accent-color: var(--accent);
     flex: none;
   }
+  .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .checkbox-field input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+    accent-color: var(--accent);
+    flex: none;
+  }
+  .checkbox-field span {
+    font-size: 14.5px;
+    font-weight: 600;
+  }
   .import-row-image-wrap {
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
@@ -1273,6 +1288,11 @@
       <div class="field-group" id="expense-date-field">
         <label class="field-label" for="expense-date">日付</label>
         <input type="date" id="expense-date">
+        <label class="checkbox-field" style="margin-top:10px;">
+          <input type="checkbox" id="expense-next-cycle-override" data-action="toggle-expense-next-cycle">
+          <span>翌月の請求として扱う</span>
+        </label>
+        <div class="field-hint" style="padding-top:4px;">カード会社への反映が遅れて、この日付の支出が本来の締め日より後の請求にまとめて来る場合はオンにしてください。</div>
       </div>
       <div class="field-group">
         <label class="field-label" for="expense-amount">金額</label>
@@ -1537,7 +1557,7 @@
 
       <div class="manual-section">
         <h3>精算</h3>
-        <p>精算タブで、締め日ごとの請求サイクルの負担額・実際の立替額・精算額を確認できます。「共有カード用口座への振り込み」「共有口座への積立」「AB間の精算」は、それぞれ該当するカードの「完了にする」ボタンで独立に記録でき、すべて完了すると支出タブの見出しに「精算済み」の印が付きます。精算済みのサイクルに後から支出を追加しようとした場合（カード会社の反映が遅れて、本来の締め日の支出が翌締め日に計上されるケースなど）は、自動的に次の未精算サイクルの支出として扱われます（支出一覧には「翌月請求分」と表示されます）。家計簿としての予算・可視化機能は集計タブにまとまっています。</p>
+        <p>精算タブで、締め日ごとの請求サイクルの負担額・実際の立替額・精算額を確認できます。「共有カード用口座への振り込み」「共有口座への積立」「AB間の精算」は、それぞれ該当するカードの「完了にする」ボタンで独立に記録でき、すべて完了すると支出タブの見出しに「精算済み」の印が付きます。精算済みのサイクルに後から支出を追加しようとした場合（カード会社の反映が遅れて、本来の締め日の支出が翌締め日に計上されるケースなど）は、自動的に次の未精算サイクルの支出として扱われます（支出一覧には「翌月請求分」と表示されます）。まだ精算していないサイクルでも、カード会社への反映自体が遅れて本来より後の請求にまとめて来ることが分かっている場合は、支出入力画面の日付欄にある「翌月の請求として扱う」をオンにすると、その支出だけ手動で1つ後のサイクルに回せます。家計簿としての予算・可視化機能は集計タブにまとまっています。</p>
       </div>
 
       <div class="manual-section">
@@ -3614,6 +3634,17 @@ import {
   let splitTypeManuallySet = false;
   let currentIsSpecial = false;
   let specialManuallySet = false;
+  // Manual override for 翌月の請求として扱う -- lets the user force an
+  // expense one cycle forward even when its natural cycle is still OPEN
+  // (the automatic rollover in determineExpenseBillingCycle() only kicks
+  // in once that cycle is already fully settled, which doesn't cover a
+  // card that just posts a transaction to the next statement outright).
+  // initialBillingNextCycle records the checkbox's value as the sheet was
+  // opened, so saveExpense() can tell "user actually toggled this" apart
+  // from "unrelated edit, leave billingYm alone" the same way it already
+  // does for the date field.
+  let currentBillingNextCycle = false;
+  let initialBillingNextCycle = false;
   let currentIncomeEntryMode = 'lump';
   let currentIncomePerMonthValues = [];
   let currentIncomeExtraValues = [];
@@ -4058,6 +4089,12 @@ import {
     currentCustomPercent = (e && e.customAPercent != null) ? e.customAPercent : 50;
     currentPaidBy = e ? e.paidBy : (loadDevicePerson() || 'shared');
     currentIsInitialCost = !!(e && e.isInitialCost);
+    // e.billingYm covers a saved expense; e.billingNextCycle covers a
+    // pending import row this checkbox was already toggled on for, before
+    // it's actually been committed (and so never had a real billingYm).
+    currentBillingNextCycle = !!(e && (e.billingYm || e.billingNextCycle));
+    initialBillingNextCycle = currentBillingNextCycle;
+    document.getElementById('expense-next-cycle-override').checked = currentBillingNextCycle;
     currentIsSpecial = e ? !!e.isSpecial : defaultSpecialForCategory(currentCategory);
     splitTypeManuallySet = !!e;
     specialManuallySet = !!e;
@@ -4106,7 +4143,12 @@ import {
     const payload = { date: date, amount: amount, memo: memo, note: note, splitType: currentSplitType, customAPercent: customAPercent, paidBy: currentPaidBy, category: currentCategory, isInitialCost: currentIsInitialCost, isSpecial: currentIsSpecial };
 
     if (editingPendingImportIndex !== null) {
-      Object.assign(pendingImportItems[editingPendingImportIndex], payload);
+      // billingNextCycle is a transient UI flag, not an expense field --
+      // kept off `payload` (which also feeds the real saved-expense path
+      // below) so it never gets written into a Firestore doc, but still
+      // needs to ride along on the pending item so commitImport() can act
+      // on it once this row is actually committed.
+      Object.assign(pendingImportItems[editingPendingImportIndex], payload, { billingNextCycle: currentBillingNextCycle });
       closeSheet('expense-sheet-backdrop');
       renderImportReviewList();
       return;
@@ -4120,16 +4162,22 @@ import {
     try {
       const withTimestamp = Object.assign({}, payload, { updatedAt: Date.now() });
       // Only recompute which cycle this bills to when the expense is brand
-      // new or its date actually changed -- re-deriving it on every edit
+      // new, its date actually changed, or the 翌月の請求として扱う
+      // checkbox was actually toggled -- re-deriving it on every edit
       // (e.g. fixing a typo in the memo) would let a cycle that got
       // settled in the meantime silently roll an already-correctly-placed
       // expense forward out of a settlement it was legitimately part of.
       const existing = editingExpenseId ? state.expenses.find(function (x) { return x.id === editingExpenseId; }) : null;
-      if (!currentIsInitialCost && (!existing || existing.date !== date)) {
+      if (!currentIsInitialCost && (!existing || existing.date !== date || currentBillingNextCycle !== initialBillingNextCycle)) {
         const closingDay = state.settings.cardClosingDay;
         const parsedDate = parseLocalDate(date);
         const naturalCycle = cycleContaining(parsedDate, closingDay);
-        const billingCycle = determineExpenseBillingCycle(parsedDate, closingDay);
+        // The checkbox forces exactly one cycle forward, regardless of
+        // whether the natural cycle is itself already settled; left
+        // unchecked, determineExpenseBillingCycle()'s automatic rollover
+        // still applies (for a cycle that's already been settled and paid
+        // out from under this otherwise-ordinary expense).
+        const billingCycle = currentBillingNextCycle ? nextCycleAfter(naturalCycle, closingDay) : determineExpenseBillingCycle(parsedDate, closingDay);
         if (cycleKey(billingCycle.ym) !== cycleKey(naturalCycle.ym)) {
           withTimestamp.billingYm = billingCycle.ym;
         } else if (existing && existing.billingYm) {
@@ -5202,12 +5250,14 @@ import {
           paidBy: item.paidBy, category: item.category, isInitialCost: item.isInitialCost || false, updatedAt: Date.now()
         };
         // Same late-arriving-charge handling as a manually-added expense
-        // (see saveExpense()): a PDF statement can itself carry a charge
-        // whose date falls in a period that's already been settled.
+        // (see saveExpense()): a PDF/text statement can itself carry a
+        // charge whose date falls in a period that's already been
+        // settled, or (item.billingNextCycle) one the user explicitly
+        // marked 翌月の請求として扱う while reviewing this import row.
         if (!item.isInitialCost) {
           const parsedDate = parseLocalDate(item.date);
           const naturalCycle = cycleContaining(parsedDate, closingDay);
-          const billingCycle = determineExpenseBillingCycle(parsedDate, closingDay);
+          const billingCycle = item.billingNextCycle ? nextCycleAfter(naturalCycle, closingDay) : determineExpenseBillingCycle(parsedDate, closingDay);
           if (cycleKey(billingCycle.ym) !== cycleKey(naturalCycle.ym)) doc_.billingYm = billingCycle.ym;
         }
         batch.set(ref, doc_);
@@ -5260,6 +5310,9 @@ import {
       case 'select-paidby':
         currentPaidBy = target.dataset.person;
         renderExpensePaidBySegmented();
+        break;
+      case 'toggle-expense-next-cycle':
+        currentBillingNextCycle = !currentBillingNextCycle;
         break;
       case 'select-device-person':
         setDevicePerson(target.dataset.person);
